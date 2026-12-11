@@ -52,6 +52,11 @@ class RTCDataChannelNative extends RTCDataChannel {
   int? _dataChannelId;
   RTCDataChannelState? _state;
   StreamSubscription<dynamic>? _eventSubscription;
+  bool _isClosed = false;
+
+  /// Whether close() has run on this channel. Owners use it to drop channels
+  /// they no longer have to close.
+  bool get isClosed => _isClosed;
 
   @override
   RTCDataChannelState? get state => _state;
@@ -76,13 +81,21 @@ class RTCDataChannelNative extends RTCDataChannel {
       forEachBatchedEvent(event, _handleSingleEvent);
 
   void _handleSingleEvent(Map<dynamic, dynamic> map) {
+    // Nothing to report once the channel is closed. The controller guards
+    // below cover the other case, where the app's callback closes this channel
+    // or its peer connection while the event is being delivered.
+    if (_isClosed) {
+      return;
+    }
     switch (map['event']) {
       case 'dataChannelStateChanged':
         _dataChannelId = map['id'];
         _state = rtcDataChannelStateForString(map['state']);
         onDataChannelState?.call(_state!);
 
-        _stateChangeController.add(_state!);
+        if (!_stateChangeController.isClosed) {
+          _stateChangeController.add(_state!);
+        }
         break;
       case 'dataChannelReceiveMessage':
         _dataChannelId = map['id'];
@@ -98,7 +111,9 @@ class RTCDataChannelNative extends RTCDataChannel {
 
         onMessage?.call(message);
 
-        _messageController.add(message);
+        if (!_messageController.isClosed) {
+          _messageController.add(message);
+        }
         break;
 
       case 'dataChannelBatchReceive':
@@ -143,7 +158,10 @@ class RTCDataChannelNative extends RTCDataChannel {
   }
 
   @override
-  Future<void> send(RTCDataChannelMessage message) {
+  Future<void> send(RTCDataChannelMessage message) async {
+    if (_isClosed) {
+      throw Exception('Can\'t send: The RTCDataChannel is closed');
+    }
     // Fire-and-forget: uses BinaryMessenger.send() directly to avoid
     // registering a reply handler. The native side performs the send
     // synchronously and has no result to return — no reply handler means
@@ -154,11 +172,22 @@ class RTCDataChannelNative extends RTCDataChannel {
       'type': message.isBinary ? 'binary' : 'text',
       'data': message.isBinary ? message.binary : message.text,
     });
-    return Future.value();
   }
 
   @override
   Future<void> close() async {
+    // The first call wins. Owners close their channels on dispose without
+    // knowing whether the app already did, and the platform side only knows
+    // the channel once.
+    if (_isClosed) {
+      return;
+    }
+    _isClosed = true;
+    _state = RTCDataChannelState.RTCDataChannelClosed;
+    onDataChannelState?.call(_state!);
+    if (!_stateChangeController.isClosed) {
+      _stateChangeController.add(_state!);
+    }
     await _stateChangeController.close();
     await _messageController.close();
     await _eventSubscription?.cancel();

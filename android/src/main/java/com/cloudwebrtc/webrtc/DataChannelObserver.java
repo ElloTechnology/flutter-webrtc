@@ -22,7 +22,6 @@ class DataChannelObserver implements DataChannel.Observer, EventChannel.StreamHa
     private final DataChannel dataChannel;
 
     private final EventChannel eventChannel;
-
     // Event dispatcher handles background processing and batched main thread delivery
     private final DataChannelEventDispatcher dispatcher = new DataChannelEventDispatcher();
 
@@ -31,6 +30,7 @@ class DataChannelObserver implements DataChannel.Observer, EventChannel.StreamHa
     // -1 means "not set" — all events are dispatched (backwards compatible).
     private volatile long bufferLowThreshold = -1;
     private volatile long lastBufferedAmount = 0;
+    private volatile boolean disposed = false;
 
     void setBufferedAmountLowThreshold(long threshold) {
         this.bufferLowThreshold = threshold;
@@ -47,6 +47,28 @@ class DataChannelObserver implements DataChannel.Observer, EventChannel.StreamHa
         eventChannel =
                 new EventChannel(messenger, "FlutterWebRTC/dataChannelEvent" + peerConnectionId + flutterId);
         eventChannel.setStreamHandler(this);
+    }
+
+    /**
+     * Stops delivering events for this data channel and releases everything that
+     * keeps this observer alive. The binary messenger holds on to a stream
+     * handler until it is cleared, so without this the observer and the data
+     * channel it points at stay alive for the whole life of the process. The
+     * native observer is unregistered first so that the JNI adapter holding a
+     * global reference to this object is destroyed too. Calling this more than
+     * once does nothing.
+     *
+     * <p>Must be called while the data channel is still valid, so before
+     * DataChannel.dispose().
+     */
+    void dispose() {
+        if (disposed) {
+            return;
+        }
+        disposed = true;
+        dataChannel.unregisterObserver();
+        eventChannel.setStreamHandler(null);
+        dispatcher.dispose();
     }
 
     private String dataChannelStateString(DataChannel.State dataChannelState) {

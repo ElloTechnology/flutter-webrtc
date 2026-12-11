@@ -152,6 +152,18 @@ class DataChannelEventDispatcher {
     }
 
     /**
+     * Releases the sink and drops any queued or pending events on channel disposal.
+     */
+    void dispose() {
+        this.eventSink = null;
+        eventQueue.clear();
+        synchronized (pendingBatch) {
+            pendingBatch.clear();
+            mainDeliveryScheduled = false;
+        }
+    }
+
+    /**
      * Dispatches a data channel message for background processing.
      * Returns immediately - does not block the WebRTC thread.
      *

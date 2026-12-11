@@ -27,6 +27,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 import org.webrtc.AudioTrack;
 import org.webrtc.CandidatePairChangeEvent;
@@ -50,8 +51,10 @@ class PeerConnectionObserver implements PeerConnection.Observer, EventChannel.St
   private final static String TAG = FlutterWebRTCPlugin.TAG;
   private static final int MAX_SEND_RETRIES = 3;
   private static final int INITIAL_RETRY_DELAY_MS = 10;
-  private final Map<String, DataChannel> dataChannels = new HashMap<>();
-  private final Map<String, DataChannelObserver> dataChannelObservers = new HashMap<>();
+  // onDataChannel writes from the signaling thread while the method handlers
+  // read, write and iterate from the platform thread.
+  private final Map<String, DataChannel> dataChannels = new ConcurrentHashMap<>();
+  private final Map<String, DataChannelObserver> dataChannelObservers = new ConcurrentHashMap<>();
   private final BinaryMessenger messenger;
   private final String id;
   private PeerConnection peerConnection;
@@ -59,6 +62,11 @@ class PeerConnectionObserver implements PeerConnection.Observer, EventChannel.St
   final Map<String, MediaStream> remoteStreams = new HashMap<>();
   private final RemoteTrackRegistry<MediaStreamTrack> remoteTracks =
       new RemoteTrackRegistry<>();
+  // Unified Plan: the track registered for each receiver id by onAddTrack, so
+  // onRemoveTrack (which gets another wrapper of the same receiver) removes
+  // that exact object.
+  private final Map<String, MediaStreamTrack> remoteTracksByReceiver =
+      new ConcurrentHashMap<>();
   final Map<String, RtpTransceiver> transceivers = new HashMap<>();
   // The transceiver from the latest onTrack call. In Unified Plan, libwebrtc
   // fires onTrack(transceiver) and then onAddTrack(transceiver's receiver) back
@@ -134,12 +142,19 @@ class PeerConnectionObserver implements PeerConnection.Observer, EventChannel.St
     remoteStreams.clear();
     remoteTracks.clear();
     lastTrackTransceiver = null;
-    dataChannels.clear();
-    dataChannelObservers.clear();
+    remoteTracksByReceiver.clear();
+    // The data channels stay registered until dispose() so that their event
+    // channel handlers can be released there. Closing the peer connection
+    // already closes them.
   }
 
   void dispose() {
     this.close();
+    // Data channels go before the peer connection because unregistering an
+    // observer needs a live connection.
+    for (String dataChannelId : new ArrayList<>(dataChannels.keySet())) {
+      disposeDataChannel(dataChannelId);
+    }
     peerConnection.dispose();
     eventChannel.setStreamHandler(null);
   }
@@ -187,10 +202,29 @@ class PeerConnectionObserver implements PeerConnection.Observer, EventChannel.St
     DataChannel dataChannel = dataChannels.get(dataChannelId);
     if (dataChannel != null) {
       dataChannel.close();
-      dataChannels.remove(dataChannelId);
-      dataChannelObservers.remove(dataChannelId);
+      // The Dart side cancels its event subscription before it calls this, so
+      // nothing is left that needs the event channel handler.
+      disposeDataChannel(dataChannelId);
     } else {
       Log.d(TAG, "dataChannelClose() dataChannel is null");
+    }
+  }
+
+  /**
+   * Releases the observer and the Java wrapper for a data channel and forgets
+   * about it. The wrapper owns a reference to the native channel that
+   * PeerConnection.dispose() does not release, so it is disposed here. The
+   * observer goes first because unregistering it needs a wrapper that has not
+   * been disposed yet.
+   */
+  private void disposeDataChannel(String dataChannelId) {
+    DataChannelObserver observer = dataChannelObservers.remove(dataChannelId);
+    if (observer != null) {
+      observer.dispose();
+    }
+    DataChannel dataChannel = dataChannels.remove(dataChannelId);
+    if (dataChannel != null) {
+      dataChannel.dispose();
     }
   }
 
@@ -627,11 +661,13 @@ class PeerConnectionObserver implements PeerConnection.Observer, EventChannel.St
       // cleared the registry. Caching its track before the event reaches Dart
       // lets track lookups skip getTransceivers(), which disposes the wrappers
       // it returned last time and is unsafe to call from two threads.
-      // onRemoveTrack leaves the entry in place: the receiver-owned wrapper
-      // stays valid until the PeerConnection is disposed, and a new receiver
-      // reusing the track id may already have replaced it.
       MediaStreamTrack receiverTrack = receiver.track();
-      remoteTracks.put(receiverTrack.id(), receiverTrack);
+      if (receiverTrack != null) {
+        String streamId = mediaStreams.length > 0 ? mediaStreams[0].getId() : "";
+        remoteTracks.put(receiverTrack.id(), receiverTrack);
+        remoteTracksByReceiver.put(receiver.id(), receiverTrack);
+        stateProvider.onRemoteTrackAdded(id, streamId, receiverTrack);
+      }
 
       // Like the receiver, the onTrack transceiver is owned by the native
       // observer, so this thread never calls getTransceivers().
@@ -642,7 +678,7 @@ class PeerConnectionObserver implements PeerConnection.Observer, EventChannel.St
         String transceiverId = transceiver.getMid();
         if (null == transceiverId) {
           transceiverId = stateProvider.getNextStreamUUID();
-          this.transceivers.put(transceiverId,transceiver);
+          this.transceivers.put(transceiverId, transceiver);
         }
         params.putMap("transceiver", transceiverToMap(transceiverId, transceiver));
       } else {
@@ -658,6 +694,10 @@ class PeerConnectionObserver implements PeerConnection.Observer, EventChannel.St
 
     MediaStreamTrack track = rtpReceiver.track();
     String trackId = track.id();
+    MediaStreamTrack registered = remoteTracksByReceiver.remove(rtpReceiver.id());
+    if (registered != null) {
+      remoteTracks.remove(trackId, registered);
+    }
     ConstraintsMap trackInfo = new ConstraintsMap();
     trackInfo.putString("id", trackId);
     trackInfo.putString("label", track.kind());
@@ -688,9 +728,8 @@ class PeerConnectionObserver implements PeerConnection.Observer, EventChannel.St
   }
 
   private void registerDataChannelObserver(String dcId, DataChannel dataChannel) {
-    // DataChannel.registerObserver implementation does not allow to
-    // unregister, so the observer is registered here and is never
-    // unregistered
+    // Keep the observer around so that its event channel handler and the
+    // native observer can be released when the channel goes away.
     DataChannelObserver observer = new DataChannelObserver(messenger, id, dcId, dataChannel);
     dataChannelObservers.put(dcId, observer);
     dataChannel.registerObserver(observer);
@@ -1127,6 +1166,7 @@ class PeerConnectionObserver implements PeerConnection.Observer, EventChannel.St
     candidateParams.putInt("sdpMLineIndex", candidate.sdpMLineIndex);
     candidateParams.putString("sdpMid", candidate.sdpMid);
     candidateParams.putString("candidate", candidate.sdp);
+    candidateParams.putString("usernameFragment", candidate.usernameFragment);
     return candidateParams.toMap();
   }
 
