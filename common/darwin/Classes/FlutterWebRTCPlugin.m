@@ -489,7 +489,7 @@ static void FlutterWebRTCApplyFieldTrials(void) {
 
 - (void)detachFromEngineForRegistrar:(NSObject<FlutterPluginRegistrar>*)registrar {
   for (RTCPeerConnection* peerConnection in _peerConnections.allValues) {
-    for (RTCDataChannel* dataChannel in peerConnection.dataChannels) {
+    for (RTCDataChannel* dataChannel in peerConnection.dataChannels.allValues) {
       dataChannel.eventSink = nil;
     }
     peerConnection.eventSink = nil;
@@ -1200,13 +1200,16 @@ static void FlutterWebRTCApplyFieldTrials(void) {
         // Dart cancels its event subscriptions before it calls dispose, so this
         // is the first point where the stream handlers can go without leaving a
         // pending cancel unanswered. Releasing them on close would do exactly that.
-        for (NSString* dataChannelId in dataChannels) {
-          [dataChannels[dataChannelId].eventChannel setStreamHandler:nil];
-          dataChannels[dataChannelId].eventChannel = nil;
-        }
+        // The engine aborts the app if a stream handler changes off the main thread.
+        runOnMainThreadSync(^{
+          for (NSString* dataChannelId in dataChannels) {
+            [dataChannels[dataChannelId].eventChannel setStreamHandler:nil];
+            dataChannels[dataChannelId].eventChannel = nil;
+          }
+          [peerConnection.eventChannel setStreamHandler:nil];
+          peerConnection.eventChannel = nil;
+        });
         [dataChannels removeAllObjects];
-        [peerConnection.eventChannel setStreamHandler:nil];
-        peerConnection.eventChannel = nil;
         [self.peerConnections removeObjectForKey:peerConnectionId];
       }
     }
